@@ -44,3 +44,5 @@ Drushti coordinates specialized agents under an orchestration layer and exposes 
 │   └── script.js           # API client & report renderer
 └── storage/
     └── uploads/            # Uploaded diagnostic artifacts (gitignored)
+ARCHITECHTURE OF THE Drushti
+<img width="1536" height="1024" alt="image" src="https://github.com/user-attachments/assets/ef308acd-b705-400b-ae69-9425bb976bf8" />
