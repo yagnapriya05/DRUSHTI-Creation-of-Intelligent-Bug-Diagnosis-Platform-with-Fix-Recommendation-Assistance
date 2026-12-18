@@ -26,7 +26,6 @@ Drushti coordinates specialized agents under an orchestration layer and exposes 
   * Provides CORS-enabled endpoints for health checks, multipart bug submissions, file uploads (`storage/uploads/`), submission history, and diagnosis retrieval.
   * Normalizes `DiagnosisReport` payloads and maintains in-memory stores for diagnoses and recent submissions.
 * **Frontends**:
-  * **Streamlit App (`app.py`)**: Form-based bug submission, multi-file log uploads, JSON diagnosis inspection, and recent submission history.
   * **Custom Web UI (`frontend/index.html`, `frontend/style.css`, `frontend/script.js`)**: Browser interface supporting live API submissions and findings views.
 
 ## Repository Structure
