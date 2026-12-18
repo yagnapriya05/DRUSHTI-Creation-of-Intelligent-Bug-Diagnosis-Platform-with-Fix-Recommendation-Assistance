@@ -1,6 +1,6 @@
 # Drushti — Intelligent Bug Diagnosis Platform with Fix Recommendation Assistance
 
-Drushti is a multi-agent bug diagnosis and fix-recommendation platform that bridges a Python/FastAPI orchestration backend with dual frontend interfaces (a Streamlit submission app and a custom HTML/CSS/JavaScript web UI). It accepts bug summaries, stack traces, raw application logs, and uploaded diagnostic files, runs a coordinated multi-agent diagnosis pipeline, and returns a structured `DiagnosisReport`.
+Drushti is a multi-agent bug diagnosis and fix-recommendation platform that bridges a Python/FastAPI orchestration backend with frontend interface (custom HTML/CSS/JavaScript web UI). It accepts bug summaries, stack traces, raw application logs, and uploaded diagnostic files, runs a coordinated multi-agent diagnosis pipeline, and returns a structured `DiagnosisReport`.
 
 ## Problem Statement
 
