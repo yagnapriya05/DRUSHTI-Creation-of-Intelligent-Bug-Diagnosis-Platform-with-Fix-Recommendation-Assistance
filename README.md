@@ -31,7 +31,7 @@ Drushti coordinates specialized agents under an orchestration layer and exposes 
 
 ## Repository Structure
 .
-├── app.py                  # Streamlit bug submission & history UI
+├── app.py                  # bug submission & history UI
 ├── main.py                 # FastAPI application & diagnosis endpoints
 ├── backend/
 │   ├── agents/             # Triage, log analysis, root cause, duplicate, remediation agents
