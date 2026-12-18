@@ -1,223 +1,329 @@
-import asyncio
-import json
-import os
-import random
-import time
-from typing import Any
+import inspect as _inspect
+import re as _re
+from datetime import datetime, timezone
+from time import perf_counter as _perf_counter
+from typing import Any, Any as _Any, Callable, Dict, List, Optional, Optional as _Optional
+from pydantic import BaseModel, Field
 
-from google import genai
-from google.genai import types
-from pydantic import ValidationError
-
-from schemas import (
-    AgentExecutionStatus,
-    BugSubmission,
+from backend.agents import (
+    DuplicateDetectionOutput,
     LogAnalysisOutput,
-    OrchestrationStatus,
+    RemediationOutput,
+    RootCauseOutput,
     TriageOutput,
-    UnifiedBugContext,
+    run_duplicate_detection_agent,
+    run_log_analysis_agent,
+    run_remediation_agent,
+    run_root_cause_agent,
+    run_triage_agent,
 )
-from agents.triage_agent import triage_bug
-from agents.log_analysis_agent import analyze_logs
+from schemas import (
+    AgentExecutionStatus as _AgentExecutionStatus,
+    BugSubmission as _BugSubmission,
+    FailurePoint as _FailurePoint,
+    LogAnalysisOutput as _LogAnalysisOutput,
+    OrchestrationStatus as _OrchestrationStatus,
+    TriageOutput as _TriageOutput,
+    UnifiedBugContext as _UnifiedBugContext,
+)
 
 
-def _get_genai_client() -> genai.Client:
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY environment variable is not set.")
-    return genai.Client(api_key=api_key)
+RetrieverFn = Callable[[str, Optional[str], int], List[Dict[str, Any]]]
 
 
-def _summarize_logs_for_triage(submission: BugSubmission, max_chars: int = 1500) -> str:
-    """Create a compact signal summary so Triage gets error context without full trace bloat."""
-    parts: list[str] = []
-    if submission.stack_trace:
-        trace_lines = [line.strip() for line in submission.stack_trace.strip().splitlines() if line.strip()]
-        tail = "\n".join(trace_lines[-12:])
-        parts.append(f"Stack trace tail:\n{tail}")
-    if submission.raw_logs:
-        log_lines = [line.strip() for line in submission.raw_logs.strip().splitlines() if line.strip()]
-        interesting = [
-            ln for ln in log_lines
-            if any(k in ln.upper() for k in ("ERROR", "ERR", "WARN", "EXCEPTION", "TRACEBACK", "FATAL", "500", "TIMEOUT"))
-        ]
-        selected = interesting[-15:] if interesting else log_lines[-15:]
-        parts.append(f"Key log lines:\n" + "\n".join(selected))
-    combined = "\n\n".join(parts)
-    return combined[:max_chars] if len(combined) > max_chars else combined
+class DiagnosisReport(BaseModel):
+    submission_id: str
+    status: str = "completed"  # completed | partial | failed
+    generated_at: str
+    bug_summary: Dict[str, Any] = Field(default_factory=dict)
+    triage: Optional[TriageOutput] = None
+    log_analysis: Optional[LogAnalysisOutput] = None
+    root_cause: Optional[RootCauseOutput] = None
+    duplicate_detection: Optional[DuplicateDetectionOutput] = None
+    remediation: Optional[RemediationOutput] = None
+    errors: List[Dict[str, str]] = Field(default_factory=list)
 
 
-def _build_log_payload(submission: BugSubmission) -> str:
-    """Combine stack trace, raw logs, and relevant description text for Log Analysis."""
-    sections: list[str] = []
-    if submission.stack_trace and submission.stack_trace.strip():
-        sections.append(f"STACK TRACE:\n{submission.stack_trace.strip()}")
-    if submission.raw_logs and submission.raw_logs.strip():
-        sections.append(f"RAW LOGS:\n{submission.raw_logs.strip()}")
-    if submission.description and submission.description.strip():
-        sections.append(f"BUG DESCRIPTION CONTEXT:\n{submission.description.strip()}")
-    return "\n\n".join(sections)
+def _build_search_query(
+    bug_data: Dict[str, Any],
+    triage_dict: Dict[str, Any],
+    log_dict: Dict[str, Any],
+) -> str:
+    parts = [
+        str(bug_data.get("title") or "").strip(),
+        str(bug_data.get("description") or "").strip(),
+        str(log_dict.get("exception_type") or "").strip(),
+        str(log_dict.get("error_message") or "").strip(),
+    ]
+    comp = (triage_dict.get("affected_component") or {}).get("primary")
+    if comp and comp != "unknown":
+        parts.append(f"component: {comp}")
+    return "\n".join(p for p in parts if p)[:2000]
 
 
-def _has_log_input(submission: BugSubmission) -> bool:
-    has_trace = bool(submission.stack_trace and submission.stack_trace.strip())
-    has_raw = bool(submission.raw_logs and submission.raw_logs.strip())
-    return has_trace or has_raw
+def run_diagnosis_pipeline(
+    bug_data: Dict[str, Any],
+    retriever_fn: Optional[RetrieverFn] = None,
+    top_k: int = 5,
+    duplicate_min_score: float = 0.88,
+    related_min_score: float = 0.72,
+) -> DiagnosisReport:
+    """
+    Executes the end-to-end multi-agent diagnosis workflow:
+1. Triage Agent + Log Analysis Agent (Milestone 2 context)
+2. Semantic RAG Retrieval over Historical Defect KB
+3. Root Cause Agent + Duplicate Detection Agent + Remediation Agent (Milestone 3)
+    """
+    submission_id = str(bug_data.get("submission_id", "sub_unknown"))
+    errors: List[Dict[str, str]] = []
 
-
-def _repair_schema_sync(
-    raw_or_error_text: str,
-    target_model: type[TriageOutput] | type[LogAnalysisOutput],
-    model_name: str = "gemini-2.5-flash",
-) -> TriageOutput | LogAnalysisOutput:
-    """Single schema-repair attempt when structured parsing/validation fails."""
-    client = _get_genai_client()
-    prompt = (
-        f"Convert or fix the following output so it strictly conforms to the required JSON schema.\n"
-        f"Do not invent ungrounded facts; use null or 'unknown' if a field cannot be determined.\n\n"
-        f"Input / Failure Context:\n{raw_or_error_text}"
-    )
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            temperature=0.0,
-            response_mime_type="application/json",
-            response_schema=target_model,
-        ),
-    )
-    if response.parsed is not None and isinstance(response.parsed, target_model):
-        return response.parsed
-    return target_model.model_validate_json(response.text or "{}")
-
-
-async def _call_with_resilience(
-    agent_fn: Any,
-    agent_args: tuple[Any, ...],
-    agent_kwargs: dict[str, Any],
-    output_model: type[TriageOutput] | type[LogAnalysisOutput],
-    max_retries: int = 3,
-    base_delay: float = 0.75,
-) -> tuple[Any | None, AgentExecutionStatus]:
-    """Execute an agent with exponential backoff retries, schema-repair fallback, and timing."""
-    start_perf = time.perf_counter()
-    last_error: str | None = None
-
-    for attempt in range(max_retries):
-        try:
-            result = await asyncio.to_thread(agent_fn, *agent_args, **agent_kwargs)
-            if not isinstance(result, output_model):
-                result = output_model.model_validate(result)
-            elapsed_ms = round((time.perf_counter() - start_perf) * 1000, 2)
-            return result, AgentExecutionStatus(
-                status="success",
-                latency_ms=elapsed_ms,
-                error_note=None,
-            )
-        except (ValidationError, json.JSONDecodeError, ValueError) as exc:
-            last_error = f"Schema/parse error on attempt {attempt + 1}: {exc}"
-            try:
-                repaired = await asyncio.to_thread(
-                    _repair_schema_sync,
-                    f"Validation error: {exc}\nArgs summary: {str(agent_args)[:1000]}",
-                    output_model,
-                )
-                elapsed_ms = round((time.perf_counter() - start_perf) * 1000, 2)
-                return repaired, AgentExecutionStatus(
-                    status="success",
-                    latency_ms=elapsed_ms,
-                    error_note="Recovered via schema-repair retry",
-                )
-            except Exception as repair_exc:
-                last_error = f"{last_error}; schema-repair failed: {repair_exc}"
-                break
-        except Exception as exc:
-            last_error = f"Transient/agent error on attempt {attempt + 1}: {type(exc).__name__}: {exc}"
-            if attempt < max_retries - 1:
-                sleep_for = base_delay * (2 ** attempt) + random.uniform(0.05, 0.25)
-                await asyncio.sleep(sleep_for)
-
-    elapsed_ms = round((time.perf_counter() - start_perf) * 1000, 2)
-    return None, AgentExecutionStatus(
-        status="failed",
-        latency_ms=elapsed_ms,
-        error_note=last_error or "Unknown agent failure",
-    )
-
-
-async def _run_triage_branch(submission: BugSubmission) -> tuple[TriageOutput | None, AgentExecutionStatus]:
-    triage_payload = {
-        "bug_id": submission.bug_id,
-        "title": submission.title,
-        "description": submission.description,
-        "environment": submission.environment,
-        "metadata": submission.metadata,
-        "log_summary": _summarize_logs_for_triage(submission),
-    }
-    return await _call_with_resilience(
-        agent_fn=triage_bug,
-        agent_args=(triage_payload,),
-        agent_kwargs={},
-        output_model=TriageOutput,
-    )
-
-
-async def _run_log_analysis_branch(submission: BugSubmission) -> tuple[LogAnalysisOutput | None, AgentExecutionStatus]:
-    if not _has_log_input(submission):
-        return None, AgentExecutionStatus(
-            status="skipped",
-            latency_ms=0.0,
-            error_note="No stack_trace or raw_logs provided; log analysis skipped.",
+    # 1. Triage Agent
+    triage_out: Optional[TriageOutput] = None
+    try:
+        triage_out = run_triage_agent(bug_data)
+    except Exception as exc:
+        errors.append({"stage": "triage_agent", "error": str(exc)})
+        triage_out = TriageOutput(
+            submission_id=submission_id,
+            reasoning="Fallback triage output due to agent error.",
         )
 
-    log_payload = _build_log_payload(submission)
-    return await _call_with_resilience(
-        agent_fn=analyze_logs,
-        agent_args=(log_payload,),
-        agent_kwargs={},
-        output_model=LogAnalysisOutput,
+    # 2. Log Analysis Agent
+    log_out: Optional[LogAnalysisOutput] = None
+    try:
+        log_out = run_log_analysis_agent(bug_data)
+    except Exception as exc:
+        errors.append({"stage": "log_analysis_agent", "error": str(exc)})
+        log_out = LogAnalysisOutput(
+            submission_id=submission_id,
+            notes="Fallback log output due to agent error.",
+        )
+
+    triage_dict = triage_out.model_dump()
+    log_dict = log_out.model_dump()
+
+    # 3. RAG / Semantic Retrieval
+    retrieved_chunks: List[Dict[str, Any]] = []
+    if retriever_fn is not None:
+        try:
+            query = _build_search_query(bug_data, triage_dict, log_dict)
+            comp_filter = (triage_dict.get("affected_component") or {}).get("primary")
+            if comp_filter == "unknown":
+                comp_filter = None
+            retrieved_chunks = retriever_fn(query, comp_filter, top_k) or []
+        except Exception as exc:
+            errors.append({"stage": "rag_retrieval", "error": str(exc)})
+
+    # 4. Root Cause Agent
+    root_cause_out: Optional[RootCauseOutput] = None
+    try:
+        root_cause_out = run_root_cause_agent(
+            bug_data=bug_data,
+            triage_output=triage_dict,
+            log_analysis_output=log_dict,
+            retrieved_chunks=retrieved_chunks,
+        )
+    except Exception as exc:
+        errors.append({"stage": "root_cause_agent", "error": str(exc)})
+        root_cause_out = RootCauseOutput(
+            submission_id=submission_id,
+            status="failed",
+            evidence_summary="Root Cause Agent failed during execution.",
+        )
+
+    # 5. Duplicate Detection Agent
+    duplicate_out: Optional[DuplicateDetectionOutput] = None
+    try:
+        duplicate_out = run_duplicate_detection_agent(
+            bug_data=bug_data,
+            candidates=retrieved_chunks,
+            duplicate_min_score=duplicate_min_score,
+            related_min_score=related_min_score,
+        )
+    except Exception as exc:
+        errors.append({"stage": "duplicate_detection_agent", "error": str(exc)})
+        duplicate_out = DuplicateDetectionOutput(
+            submission_id=submission_id,
+            status="failed",
+            duplicate_status="insufficient_evidence",
+        )
+
+    # 6. Remediation Agent
+    remediation_out: Optional[RemediationOutput] = None
+    try:
+        remediation_out = run_remediation_agent(
+            bug_data=bug_data,
+            triage_output=triage_dict,
+            log_analysis_output=log_dict,
+            root_cause_output=root_cause_out.model_dump(),
+            duplicate_output=duplicate_out.model_dump(),
+        )
+    except Exception as exc:
+        errors.append({"stage": "remediation_agent", "error": str(exc)})
+        remediation_out = RemediationOutput(
+            submission_id=submission_id,
+            status="failed",
+        )
+
+    overall_status = "completed" if not errors else "partial"
+
+    return DiagnosisReport(
+        submission_id=submission_id,
+        status=overall_status,
+        generated_at=datetime.now(timezone.utc).isoformat(),
+        bug_summary={
+            "title": bug_data.get("title", ""),
+            "description": bug_data.get("description", ""),
+            "environment": bug_data.get("environment", {}),
+            "has_stack_trace": bool((bug_data.get("stack_trace") or "").strip()),
+            "has_logs": bool((bug_data.get("logs") or "").strip()),
+        },
+        triage=triage_out,
+        log_analysis=log_out,
+        root_cause=root_cause_out,
+        duplicate_detection=duplicate_out,
+        remediation=remediation_out,
+        errors=errors,
     )
 
 
-def _compute_overall_status(
-    triage_status: AgentExecutionStatus,
-    log_status: AgentExecutionStatus,
-) -> str:
-    triage_ok = triage_status.status == "success"
-    log_ok_or_skipped = log_status.status in ("success", "skipped")
-
-    if triage_ok and log_ok_or_skipped:
-        return "completed"
-    if triage_ok or log_status.status == "success":
-        return "partial_success"
-    return "failed"
+def _repair_schema_sync(raw_output: _Any, target_type: str) -> _Any:
+    raise RuntimeError(f"Schema repair unavailable for {target_type}")
 
 
-async def process_bug_submission(submission: BugSubmission) -> UnifiedBugContext:
-    """Orchestrate Triage and Log Analysis in parallel and return UnifiedBugContext."""
-    (triage_result, triage_status), (log_result, log_status) = await asyncio.gather(
-        _run_triage_branch(submission),
-        _run_log_analysis_branch(submission),
+def triage_bug(payload: dict[str, _Any]) -> _TriageOutput:
+    res = run_triage_agent(payload)
+    if isinstance(res, _TriageOutput):
+        return res
+    data = res.model_dump() if hasattr(res, "model_dump") else dict(res)
+    comp = data.get("affected_component")
+    if isinstance(comp, dict):
+        comp = comp.get("primary") or "unknown"
+    sev = data.get("severity")
+    if sev not in ("Critical", "High", "Medium", "Low"):
+        sev = "Medium"
+    prio = data.get("priority")
+    if prio not in ("P0", "P1", "P2", "P3"):
+        prio = "P2"
+    return _TriageOutput(
+        severity=sev,
+        priority=prio,
+        affected_component=str(comp or "unknown"),
+        confidence=float(data.get("confidence", 0.5)),
+        reasoning=str(data.get("reasoning") or "Triaged from submission context."),
     )
 
-    overall_status = _compute_overall_status(triage_status, log_status)
 
-    orch_status = OrchestrationStatus(
-        triage=triage_status,
-        log_analysis=log_status,
-        overall_status=overall_status,
+def analyze_logs(log_payload: str) -> _LogAnalysisOutput:
+    cleaned = log_payload.strip()
+    py_frames = _re.findall(r'File "([^"]+)", line (\d+), in ([A-Za-z0-9_<>.]+)', cleaned)
+    exc_match = _re.search(
+        r"\b([A-Za-z0-9_.$]+(?:Error|Exception|Throwable|Failure))\b(?::\s*(.*))?",
+        cleaned,
+    )
+    failure_point = _FailurePoint()
+    code_path: list[str] = []
+    if py_frames:
+        for file_path, line_str, func_name in py_frames:
+            short_file = file_path.split("/")[-1].split("\\")[-1]
+            code_path.append(f"{short_file}:{func_name}:{line_str}")
+        last_file, last_line, last_func = py_frames[-1]
+        failure_point = _FailurePoint(
+            file=last_file.split("/")[-1].split("\\")[-1],
+            method=last_func,
+            line=int(last_line),
+        )
+    return _LogAnalysisOutput(
+        exception_type=exc_match.group(1) if exc_match else None,
+        error_message=(exc_match.group(2) or cleaned.splitlines()[0][:240]) if cleaned else None,
+        failure_point=failure_point,
+        affected_code_path=code_path,
+        confidence=0.9 if (exc_match or code_path) else 0.65,
     )
 
-    return UnifiedBugContext(
-        schema_version="1.0",
+
+async def _maybe_await_val(val: _Any) -> _Any:
+    if _inspect.isawaitable(val):
+        return await val
+    return val
+
+
+async def process_bug_submission(submission: _BugSubmission) -> _UnifiedBugContext:
+    now = lambda: datetime.now(timezone.utc)
+    triage_status = _AgentExecutionStatus(status="running", started_at=now())
+    log_status = _AgentExecutionStatus(status="pending")
+    triage_out: _Optional[_TriageOutput] = None
+    log_out: _Optional[_LogAnalysisOutput] = None
+
+    t0 = _perf_counter()
+    try:
+        payload = {
+            "submission_id": submission.bug_id,
+            "bug_id": submission.bug_id,
+            "title": submission.title,
+            "description": submission.description,
+            "environment": submission.environment,
+            "logs": "\n".join(p for p in (submission.stack_trace or "", submission.raw_logs or "") if p.strip()),
+        }
+        raw_triage = await _maybe_await_val(triage_bug(payload))
+        if isinstance(raw_triage, _TriageOutput):
+            triage_out = raw_triage
+        elif isinstance(raw_triage, dict):
+            triage_out = _TriageOutput.model_validate(raw_triage)
+        else:
+            triage_out = _TriageOutput.model_validate(_repair_schema_sync(raw_triage, "TriageOutput"))
+        triage_status.status = "success"
+        triage_status.completed_at = now()
+        triage_status.latency_ms = round((_perf_counter() - t0) * 1000.0, 3)
+    except Exception as exc:
+        triage_status.status = "failed"
+        triage_status.completed_at = now()
+        triage_status.latency_ms = round((_perf_counter() - t0) * 1000.0, 3)
+        triage_status.error_note = str(exc)
+
+    combined_logs = "\n\n".join(
+        p.strip() for p in (submission.stack_trace or "", submission.raw_logs or "") if p.strip()
+    )
+    if not combined_logs:
+        log_status.status = "skipped"
+        log_status.completed_at = now()
+        log_status.latency_ms = 0.0
+    else:
+        log_status.status = "running"
+        log_status.started_at = now()
+        t1 = _perf_counter()
+        try:
+            raw_logs = await _maybe_await_val(analyze_logs(combined_logs))
+            if isinstance(raw_logs, _LogAnalysisOutput):
+                log_out = raw_logs
+            elif isinstance(raw_logs, dict):
+                log_out = _LogAnalysisOutput.model_validate(raw_logs)
+            else:
+                log_out = _LogAnalysisOutput.model_validate(_repair_schema_sync(raw_logs, "LogAnalysisOutput"))
+            log_status.status = "success"
+            log_status.completed_at = now()
+            log_status.latency_ms = round((_perf_counter() - t1) * 1000.0, 3)
+        except Exception as exc:
+            log_status.status = "failed"
+            log_status.completed_at = now()
+            log_status.latency_ms = round((_perf_counter() - t1) * 1000.0, 3)
+            log_status.error_note = str(exc)
+
+    active = [triage_status.status] + ([log_status.status] if log_status.status != "skipped" else [])
+    overall = (
+        "completed"
+        if all(s == "success" for s in active)
+        else ("partial_success" if any(s == "success" for s in active) else "failed")
+    )
+
+    return _UnifiedBugContext(
         bug_id=submission.bug_id,
         submission=submission,
-        triage=triage_result,
-        log_analysis=log_result,
-        orchestration_status=orch_status,
+        triage=triage_out,
+        log_analysis=log_out,
+        orchestration_status=_OrchestrationStatus(
+            triage=triage_status,
+            log_analysis=log_status,
+            overall_status=overall,
+        ),
     )
-
-
-def process_bug_submission_sync(submission: BugSubmission) -> UnifiedBugContext:
-    """Synchronous wrapper for scripts or non-async callers."""
-    return asyncio.run(process_bug_submission(submission))

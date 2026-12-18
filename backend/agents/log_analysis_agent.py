@@ -1,111 +1,147 @@
-import os
-from google import genai
-from google.genai import types
-from agents.log_preprocessing import preprocess_logs
-from schemas import FailurePoint, LogAnalysisOutput
+import re
+from typing import Any, Dict, List, Optional
+from pydantic import BaseModel, Field
 
-SYSTEM_INSTRUCTION = """
-You are Drushti's Log Analysis Agent. Extract structured root-cause failure details
-from pre-processed logs, stack traces, and optional bug descriptions.
-
-Rules:
-1. Chained exceptions: When exceptions are nested or wrapped (e.g., Java "Caused by:",
-   Python chained tracebacks, or wrapper errors), trace to the underlying ROOT CAUSE
-   exception and root application frame rather than stopping at an outer wrapper.
-2. Application vs. third-party frames: Prioritize application/project code frames over
-   framework, runtime, or library internals (such as site-packages, node_modules,
-   Spring/JVM/HTTP server internals) when choosing failure_point and affected_code_path.
-3. Missing or partial info: Never invent file names, classes, methods, or line numbers.
-   Set any unknown field in failure_point to null, and use [] for affected_code_path if
-   no call frames are present.
-4. Confidence calibration (0.0 to 1.0):
-   - 0.85–1.0: Clear stack trace with exact file/method/line and clear root exception.
-   - 0.50–0.84: Partial stack trace or clear error/status string with some missing frame details.
-   - 0.10–0.49: No stack trace; only vague text, status code, or heavily truncated log.
-   - 0.0: Completely empty/unusable input.
-
-Few-shot examples:
-Example A (Java chained exception):
-Input:
-java.lang.RuntimeException: Failed to send digest
-  at com.drushti.worker.DigestJob.run(DigestJob.java:44)
-Caused by: java.lang.NullPointerException: Cannot invoke "UserProfile.getTimezone()" because "profile" is null
-  at com.drushti.notify.NotificationService.scheduleDigest(NotificationService.java:142)
-  at com.drushti.notify.DigestJob.run(DigestJob.java:41)
-Output:
-{
-  "exception_type": "NullPointerException",
-  "error_message": "Cannot invoke \\"UserProfile.getTimezone()\\" because \\"profile\\" is null",
-  "failure_point": {
-    "file": "NotificationService.java",
-    "class_name": "NotificationService",
-    "method": "scheduleDigest",
-    "line": 142
-  },
-  "affected_code_path": [
-    "DigestJob.run:41",
-    "NotificationService.scheduleDigest:142"
-  ],
-  "confidence": 0.95
-}
-
-Example B (No stack trace / unstructured snippet):
-Input:
-Checkout timed out talking to inventory service (HTTP 504) after 3s.
-Output:
-{
-  "exception_type": "HTTP 504",
-  "error_message": "Checkout timed out talking to inventory service after 3s",
-  "failure_point": {
-    "file": null,
-    "class_name": null,
-    "method": null,
-    "line": null
-  },
-  "affected_code_path": [],
-  "confidence": 0.35
-}
-""".strip()
+from backend.agents._llm_client import call_llm_json
 
 
-def analyze_logs(
-    raw_logs: str | None,
-    context_hint: str | None = None,
-    model: str = "gemini-2.5-flash",
-) -> LogAnalysisOutput:
-    preprocessed = preprocess_logs(raw_logs)
+class FailurePoint(BaseModel):
+    file_name: Optional[str] = None
+    class_name: Optional[str] = None
+    method_name: Optional[str] = None
+    line_number: Optional[int] = None
 
-    if not preprocessed.cleaned_text and not (context_hint and context_hint.strip()):
-        return LogAnalysisOutput(
-            exception_type=None,
-            error_message=None,
-            failure_point=FailurePoint(),
-            affected_code_path=[],
-            confidence=0.0,
-        )
 
-    prompt_parts = []
-    if context_hint and context_hint.strip():
-        prompt_parts.append(f"Bug Context / Description:\n{context_hint.strip()}")
-    if preprocessed.cleaned_text:
-        prompt_parts.append(f"Pre-processed Logs:\n{preprocessed.cleaned_text}")
-    if preprocessed.stack_blocks:
-        blocks_formatted = "\n---\n".join(preprocessed.stack_blocks)
-        prompt_parts.append(f"Detected Stack Blocks:\n{blocks_formatted}")
+class CauseEntry(BaseModel):
+    exception_type: str
+    error_message: str = ""
+    failure_point: Optional[str] = None
 
-    client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
-    response = client.models.generate_content(
-        model=model,
-        contents="\n\n".join(prompt_parts),
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            temperature=0.1,
-            response_mime_type="application/json",
-            response_schema=LogAnalysisOutput,
-        ),
+
+class LogAnalysisOutput(BaseModel):
+    agent: str = "log_analysis_agent"
+    submission_id: str
+    logs_present: bool = False
+    log_format_detected: str = "none"
+    exception_type: Optional[str] = None
+    error_message: Optional[str] = None
+    failure_point: FailurePoint = Field(default_factory=FailurePoint)
+    affected_code_path: List[str] = Field(default_factory=list)
+    cause_chain: List[CauseEntry] = Field(default_factory=list)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
+    notes: str = ""
+
+
+SYSTEM_PROMPT = """You are the Log Analysis Agent for an Intelligent Bug Diagnosis Platform.
+Analyze stack traces, error messages, and application logs.
+Extract:
+- exception_type: exact exception or error class/type
+- error_message: concise error message
+- failure_point: {file_name, class_name, method_name, line_number}
+- affected_code_path: ordered list of relevant frames leading to the failure
+- cause_chain: list of {exception_type, error_message, failure_point} if nested causes exist
+- confidence: float 0.0-1.0
+
+If no stack trace or error log is provided, set logs_present=false and do NOT invent stack frames.
+Return ONLY valid JSON matching the schema."""
+
+
+def _parse_logs_heuristically(submission_id: str, raw_text: str) -> Dict[str, Any]:
+    cleaned = raw_text.strip()
+    if not cleaned:
+        return {
+            "agent": "log_analysis_agent",
+            "submission_id": submission_id,
+            "logs_present": False,
+            "log_format_detected": "none",
+            "exception_type": None,
+            "error_message": None,
+            "failure_point": {},
+            "affected_code_path": [],
+            "cause_chain": [],
+            "confidence": 0.0,
+            "notes": "No stack trace or error logs provided; log analysis skipped.",
+        }
+
+    # Python traceback style: File "path/file.py", line 42, in func_name
+    py_frames = re.findall(
+        r'File "([^"]+)", line (\d+), in ([A-Za-z0-9_<>.]+)', cleaned
+    )
+    # JVM / Java style: at pkg.Class.method(File.java:84)
+    java_frames = re.findall(
+        r"at ([A-Za-z0-9_.$]+)\.([A-Za-z0-9_$<>]+)\(([^:()]+):(\d+)\)", cleaned
     )
 
-    if response.parsed is not None:
-        return response.parsed
+    exc_match = re.search(
+        r"\b([A-Za-z0-9_.$]+(?:Error|Exception|Throwable|Failure))\b(?::\s*(.*))?",
+        cleaned,
+    )
+    exception_type = exc_match.group(1) if exc_match else None
+    error_message = (exc_match.group(2) or "").strip() if exc_match else None
 
-    return LogAnalysisOutput.model_validate_json(response.text)
+    code_path: List[str] = []
+    failure_point: Dict[str, Any] = {}
+    fmt = "plain_text_log"
+
+    if py_frames:
+        fmt = "python_traceback"
+        for file_path, line_no, func_name in py_frames:
+            short_file = file_path.split("/")[-1].split("\\")[-1]
+            code_path.append(f"{short_file}:{func_name} (line {line_no})")
+        last_file, last_line, last_func = py_frames[-1]
+        failure_point = {
+            "file_name": last_file.split("/")[-1].split("\\")[-1],
+            "class_name": None,
+            "method_name": last_func,
+            "line_number": int(last_line),
+        }
+    elif java_frames:
+        fmt = "jvm_stacktrace"
+        for cls_full, method_name, file_name, line_no in java_frames:
+            code_path.append(f"{cls_full}.{method_name}({file_name}:{line_no})")
+        cls_full, method_name, file_name, line_no = java_frames[0]
+        failure_point = {
+            "file_name": file_name,
+            "class_name": cls_full,
+            "method_name": method_name,
+            "line_number": int(line_no),
+        }
+    elif cleaned.lstrip().startswith("{"):
+        fmt = "json_log"
+
+    conf = 0.8 if (exception_type or code_path) else 0.45
+    return {
+        "agent": "log_analysis_agent",
+        "submission_id": submission_id,
+        "logs_present": True,
+        "log_format_detected": fmt,
+        "exception_type": exception_type,
+        "error_message": error_message or cleaned.splitlines()[0][:240],
+        "failure_point": failure_point,
+        "affected_code_path": code_path,
+        "cause_chain": [],
+        "confidence": conf,
+        "notes": f"Extracted using {fmt} parser.",
+    }
+
+
+def run_log_analysis_agent(bug_data: Dict[str, Any]) -> LogAnalysisOutput:
+    submission_id = str(bug_data.get("submission_id", "sub_unknown"))
+    combined_logs = "\n".join(
+        part.strip()
+        for part in [
+            str(bug_data.get("stack_trace") or ""),
+            str(bug_data.get("logs") or ""),
+        ]
+        if part and part.strip()
+    )
+    fallback = _parse_logs_heuristically(submission_id, combined_logs)
+    if not fallback["logs_present"]:
+        return LogAnalysisOutput.model_validate(fallback)
+
+    user_prompt = (
+        f"Submission ID: {submission_id}\n"
+        f"Stack Trace & Logs:\n{combined_logs[:8000]}"
+    )
+    raw = call_llm_json(SYSTEM_PROMPT, user_prompt, fallback_data=fallback)
+    return LogAnalysisOutput.model_validate(raw)

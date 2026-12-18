@@ -1,0 +1,39 @@
+[
+  {
+    "bug_id": "EVAL-01",
+    "scenario": "description_only",
+    "submission": {
+      "bug_id": "EVAL-01",
+      "title": "Export CSV button does nothing on Safari",
+      "description": "Clicking Export CSV on the reports page has no effect on Safari 18; Chrome works fine.",
+      "environment": "prod"
+    },
+    "expected": {
+      "severity": "Medium",
+      "priority": "P2",
+      "affected_component": "reports-ui",
+      "exception_type": null,
+      "failure_point": {"file": null, "class_name": null, "method": null, "line": null},
+      "affected_code_path": []
+    }
+  },
+  {
+    "bug_id": "EVAL-02",
+    "scenario": "description_and_trace",
+    "submission": {
+      "bug_id": "EVAL-02",
+      "title": "Invoice PDF generation crashes with KeyError",
+      "description": "Generating invoices for enterprise accounts throws KeyError 'tax_rate'.",
+      "stack_trace": "Traceback (most recent call last):\n  File \"billing.py\", line 73, in build_invoice\n    rate = cfg['tax_rate']\nKeyError: 'tax_rate'",
+      "environment": "prod"
+    },
+    "expected": {
+      "severity": "High",
+      "priority": "P1",
+      "affected_component": "billing-service",
+      "exception_type": "KeyError",
+      "failure_point": {"file": "billing.py", "class_name": null, "method": "build_invoice", "line": 73},
+      "affected_code_path": ["billing.py:73 -> build_invoice"]
+    }
+  }
+]

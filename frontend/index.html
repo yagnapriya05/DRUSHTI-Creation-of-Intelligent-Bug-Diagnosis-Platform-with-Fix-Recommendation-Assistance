@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Drushti — Intelligent Bug Diagnosis Platform</title>
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="Drushti_logo.png" alt="Drushti Logo" class="brand-logo" />
+      <div>
+        <h1>Intelligent Bug Diagnosis Platform</h1>
+        <p class="subtitle">Multi-Agent Triage, Log Analysis, RAG Root Cause &amp; Remediation</p>
+      </div>
+    </div>
+
+    <nav class="nav-tabs" role="tablist">
+      <button class="nav-btn active" data-view="submit-view">1. Submit Bug</button>
+      <button class="nav-btn" data-view="findings-view">2. Diagnosis Findings</button>
+      <button class="nav-btn" data-view="analytics-view">3. Pattern Analytics</button>
+      <button class="nav-btn" data-view="kb-view">4. KB Growth</button>
+    </nav>
+
+    <div class="api-status">
+      <label class="toggle-label">
+        <input type="checkbox" id="demoModeToggle" checked />
+        <span>Demo Mode (Mock Pipeline)</span>
+      </label>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ==================== VIEW 1: BUG SUBMISSION (M1.3) ==================== -->
+    <section id="submit-view" class="view active">
+      <div class="section-header">
+        <h2>Bug Submission Module</h2>
+        <p>Submit bug descriptions, pasted stack traces/logs, or upload log/report files (<code>.log</code>, <code>.txt</code>, <code>.json</code>, <code>.csv</code>, <code>.xml</code>, <code>.stacktrace</code>).</p>
+      </div>
+
+      <div class="grid-2">
+        <form id="bugSubmissionForm" class="card" novalidate>
+          <h3>New Bug Report</h3>
+
+          <div class="form-group">
+            <label for="bugTitle">Title / Summary <span class="req">*</span></label>
+            <input type="text" id="bugTitle" placeholder="e.g., NullPointerException during session refresh in auth-service" required />
+            <small class="field-error" id="err-bugTitle"></small>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="componentHint">Component Hint (Optional)</label>
+              <select id="componentHint">
+                <option value="">Auto-detect via Triage Agent</option>
+                <option value="auth-service">auth-service</option>
+                <option value="api-gateway">api-gateway</option>
+                <option value="storage-upload">storage-upload</option>
+                <option value="vector-search">vector-search</option>
+                <option value="ui-submission">ui-submission</option>
+              </select>
+            </div>
+
+            <div class="form-group">
+              <label for="severityHint">Severity Hint (Optional)</label>
+              <select id="severityHint">
+                <option value="">Auto-classify via Triage Agent</option>
+                <option value="Critical">Critical</option>
+                <option value="High">High</option>
+                <option value="Medium">Medium</option>
+                <option value="Low">Low</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="envOs">Environment OS</label>
+              <input type="text" id="envOs" placeholder="e.g., Linux x86_64" />
+            </div>
+            <div class="form-group">
+              <label for="envRuntime">Runtime / Version</label>
+              <input type="text" id="envRuntime" placeholder="e.g., Java 21.0.2 / App 2.4.1" />
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="bugDescription">Detailed Bug Description</label>
+            <textarea id="bugDescription" rows="4" placeholder="Steps to reproduce, expected vs. actual behavior, impact..."></textarea>
+            <small class="field-error" id="err-bugDescription"></small>
+          </div>
+
+          <div class="form-group">
+            <label for="stackTraceInput">Stack Trace (Optional)</label>
+            <textarea id="stackTraceInput" class="mono" rows="5" placeholder="Paste full stack trace here..."></textarea>
+          </div>
+
+          <div class="form-group">
+            <label for="errorLogsInput">Error Logs (Optional)</label>
+            <textarea id="errorLogsInput" class="mono" rows="4" placeholder="Paste application or server logs here..."></textarea>
+          </div>
+
+          <div class="form-group">
+            <label for="logFileInput">Upload Log / Report File (Max 5 MB)</label>
+            <input type="file" id="logFileInput" accept=".log,.txt,.json,.csv,.xml,.stacktrace" />
+            <small class="muted" id="fileMetaInfo">Allowed: .log, .txt, .json, .csv, .xml, .stacktrace</small>
+            <small class="field-error" id="err-logFileInput"></small>
+          </div>
+
+          <div class="form-row">
+            <label class="toggle-label">
+              <input type="checkbox" id="redactSecrets" checked />
+              <span>Redact tokens, API keys, emails &amp; IPs before storage</span>
+            </label>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" id="submitBtn">Run Multi-Agent Diagnosis</button>
+            <button type="button" class="btn btn-secondary" id="loadSampleBtn">Fill Sample Bug</button>
+            <button type="button" class="btn btn-ghost" id="loadNoLogSampleBtn">Fill Description-Only Sample</button>
+          </div>
+        </form>
+
+        <div class="card">
+          <h3>Recent Submissions &amp; Pipeline Status</h3>
+          <p class="muted">Click any submission below to inspect its complete Structured Findings Report.</p>
+          <div id="submissionHistoryList" class="history-list"></div>
+
+          <div class="info-box">
+            <h4>Pipeline Stages</h4>
+            <ol class="pipeline-steps">
+              <li><strong>Ingestion &amp; Validation:</strong> Normalizes line endings, redacts secrets, validates schema/files.</li>
+              <li><strong>Parallel First-Pass Agents:</strong> Triage Agent + Log Analysis Agent assemble <code>bug_context</code>.</li>
+              <li><strong>RAG &amp; Synthesis Agents:</strong> Root Cause, Duplicate Detection &amp; Remediation retrieve historical evidence.</li>
+            </ol>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: STRUCTURED FINDINGS DISPLAY (M2 & M3.4) ==================== -->
+    <section id="findings-view" class="view">
+      <div class="section-header row-between">
+        <div>
+          <h2>Structured Findings &amp; Diagnosis Report</h2>
+          <p id="findingsSubtitle">Select or submit a bug report to inspect agent outputs, evidence, and recommendations.</p>
+        </div>
+        <div id="overallStatusBadge"></div>
+      </div>
+
+      <div class="card" id="submissionSummaryCard">
+        <div class="row-between">
+          <div>
+            <span class="meta-id" id="dispSubmissionId">sub_20261216_001</span>
+            <h3 id="dispTitle">NullPointerException during session refresh</h3>
+          </div>
+          <div class="meta-tags" id="dispEnvTags"></div>
+        </div>
+        <p id="dispDescription" class="body-text"></p>
+        <details class="raw-details">
+          <summary>View Sanitized Raw Input &amp; Logs</summary>
+          <pre id="dispRawLogs" class="code-block"></pre>
+        </details>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h3>Triage Agent</h3>
+            <span class="badge badge-agent">Agent Conclusion</span>
+          </div>
+          <div id="triageContent"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h3>Log Analysis Agent</h3>
+            <span class="badge badge-agent">Parsed Diagnostics</span>
+          </div>
+          <div id="logAnalysisContent"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>Root Cause Analysis Agent (RAG-Grounded)</h3>
+          <div class="legend-group">
+            <span class="badge badge-evidence">Retrieved KB Evidence</span>
+            <span class="badge badge-agent">Agent Reasoning</span>
+          </div>
+        </div>
+        <div id="rootCauseContent"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>Duplicate Detection Agent</h3>
+          <span class="badge badge-evidence">Semantic Vector Match</span>
+        </div>
+        <div id="duplicateContent"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>Remediation Agent</h3>
+          <span class="badge badge-rec">Recommended Actions</span>
+        </div>
+        <div id="remediationContent"></div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: DEFECT PATTERN ANALYTICS (M4.1) ==================== -->
+    <section id="analytics-view" class="view">
+      <div class="section-header">
+        <h2>Defect Pattern Analytics</h2>
+        <p>Systemic trends across historical defects (Mozilla, Apache, Eclipse) and submitted platform bugs.</p>
+      </div>
+
+      <div class="card filter-bar">
+        <div class="form-group">
+          <label for="filterComponent">Component</label>
+          <select id="filterComponent">
+            <option value="ALL">All Components</option>
+            <option value="auth-service">auth-service</option>
+            <option value="api-gateway">api-gateway</option>
+            <option value="storage-upload">storage-upload</option>
+            <option value="vector-search">vector-search</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="filterSeverity">Severity</label>
+          <select id="filterSeverity">
+            <option value="ALL">All Severities</option>
+            <option value="Critical">Critical</option>
+            <option value="High">High</option>
+            <option value="Medium">Medium</option>
+            <option value="Low">Low</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="filterEcosystem">Ecosystem</label>
+          <select id="filterEcosystem">
+            <option value="ALL">All Sources</option>
+            <option value="mozilla">Mozilla</option>
+            <option value="apache">Apache</option>
+            <option value="eclipse">Eclipse</option>
+            <option value="platform">Platform Submissions</option>
+          </select>
+        </div>
+        <button type="button" class="btn btn-primary" id="applyAnalyticsFilterBtn">Apply Filters</button>
+      </div>
+
+      <div class="kpi-grid" id="analyticsKpis"></div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Severity &amp; Priority Breakdown</h3>
+          <div id="severityChartContainer"></div>
+        </div>
+        <div class="card">
+          <h3>Top Affected Components</h3>
+          <div id="componentChartContainer"></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Recurring Exception Types &amp; Root Causes</h3>
+          <div id="exceptionRootCauseContainer"></div>
+        </div>
+        <div class="card">
+          <h3>Semantic Bug Clusters &amp; Weekly Trend</h3>
+          <div id="clustersAndTrendContainer"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 4: KNOWLEDGE BASE GROWTH (M4.2) ==================== -->
+    <section id="kb-view" class="view">
+      <div class="section-header">
+        <h2>Knowledge Base Growth &amp; Verification</h2>
+        <p>Promote resolved bugs with confirmed fixes into the vector store after validation and deduplication checks.</p>
+      </div>
+
+      <div class="grid-2">
+        <form id="kbGrowthForm" class="card" novalidate>
+          <h3>Submit Confirmed Fix for KB Indexing</h3>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="kbBugId">Submission / Bug ID <span class="req">*</span></label>
+              <input type="text" id="kbBugId" value="sub_20261216_001" required />
+            </div>
+            <div class="form-group">
+              <label for="kbComponent">Affected Component <span class="req">*</span></label>
+              <input type="text" id="kbComponent" value="auth-service" required />
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="kbDescription">Bug Description <span class="req">*</span></label>
+            <textarea id="kbDescription" rows="2" required>Session refresh throws unhandled NullPointerException when refreshToken header is empty or null.</textarea>
+          </div>
+
+          <div class="form-group">
+            <label for="kbErrorInfo">Error / Exception Information <span class="req">*</span></label>
+            <input type="text" id="kbErrorInfo" value="java.lang.NullPointerException at TokenManager.refresh(TokenManager.java:84)" required />
+          </div>
+
+          <div class="form-group">
+            <label for="kbRootCause">Verified Root Cause <span class="req">*</span></label>
+            <textarea id="kbRootCause" rows="2" required>TokenManager.refresh() invoked refreshToken.trim() without checking for null or blank string values.</textarea>
+          </div>
+
+          <div class="form-group">
+            <label for="kbConfirmedFix">Confirmed Fix &amp; Verification Details <span class="req">*</span></label>
+            <textarea id="kbConfirmedFix" rows="3" required>Added null/blank validation guard in TokenManager.refresh() returning HTTP 401 InvalidTokenException; verified via PR #412 and unit tests.</textarea>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="kbApprover">Reviewer / Approver <span class="req">*</span></label>
+              <input type="text" id="kbApprover" placeholder="e.g., lead-eng@team.io" required />
+            </div>
+            <div class="form-group">
+              <label for="kbResolutionStatus">Resolution Status</label>
+              <select id="kbResolutionStatus">
+                <option value="FIXED">RESOLVED — FIXED</option>
+                <option value="WORKAROUND">RESOLVED — WORKAROUND</option>
+              </select>
+            </div>
+          </div>
+
+          <button type="submit" class="btn btn-primary">Validate, Approve &amp; Upsert to KB</button>
+          <div id="kbFeedbackBanner" class="feedback-banner hidden"></div>
+        </form>
+
+        <div class="card">
+          <h3>Indexed KB Entries &amp; Deduplication Guard</h3>
+          <p class="muted">Records below are embedded and retrievable by Root Cause, Duplicate Detection, and Remediation agents.</p>
+          <div id="kbEntriesList" class="history-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="analytics-charts.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

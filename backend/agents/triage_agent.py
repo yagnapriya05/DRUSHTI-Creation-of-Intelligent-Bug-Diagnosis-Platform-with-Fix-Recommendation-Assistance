@@ -1,94 +1,113 @@
-import os
-from typing import Sequence
+from typing import Any, Dict, List, Optional
+from pydantic import BaseModel, Field
 
-from google import genai
-from google.genai import types
-from schemas import BugSubmission, TriageOutput
-
-DEFAULT_COMPONENTS: list[str] = [
-    "auth-service",
-    "checkout-api",
-    "payment-gateway",
-    "order-processor",
-    "inventory-service",
-    "notification-service",
-    "ui-dashboard",
-    "reporting-service",
-]
+from backend.agents._llm_client import call_llm_json
 
 
-def build_triage_system_prompt(components: Sequence[str] = DEFAULT_COMPONENTS) -> str:
-    component_lines = "\n".join(f"- {comp}" for comp in components)
-    return f"""
-You are Drushti's Triage Agent (M2.1). Evaluate incoming bug submissions and return structured triage output.
-
-## 1. Severity Rubric (Technical / System Impact)
-- Critical: Data loss, security breach/vulnerability, system outage, or a core workflow completely broken.
-- High: Major feature broken or severe performance/functional degradation with limited or painful workarounds.
-- Medium: Partial or non-core functionality affected, or a clear, reasonable workaround exists.
-- Low: Minor UI/cosmetic issue, typo, or edge-case behavior with minimal impact.
-
-## 2. Priority Rubric (Scheduling Urgency)
-Assign priority based on user reach, business/customer impact, release-blocker status, and workarounds:
-- P0: Immediate action / release blocker; critical system impact or severe high-visibility outage with no viable workaround.
-- P1: Urgent; major impact on active users/key flows, or high-visibility/release-sensitive issue even if technical severity is Moderate or Low.
-- P2: Normal scheduling; moderate impact, non-core flow, or available workaround.
-- P3: Low urgency; minor impact, edge case, or cosmetic fix suitable for backlog.
-Note: Severity measures technical impact; Priority measures scheduling urgency. A Low-severity bug on a high-visibility or release-blocking flow can have higher priority than a Medium-severity edge case.
-
-## 3. Affected Component & Fallback Rules
-Choose ONLY from these canonical components:
-{component_lines}
-
-- If the description, metadata, or logs do not clearly point to one of the known components, set `affected_component` to "unknown" and set `confidence` below 0.60.
-- Calibrate `confidence` (0.0 to 1.0) lower (typically < 0.60) when the report is vague, contradictory, or missing logs/repro steps.
-
-## 4. Evidence-Backed Reasoning Rules
-- Write 1 to 3 crisp sentences.
-- Cite concrete phrases from the bug report or specific error/log signals as evidence for severity, priority, and affected_component.
-""".strip()
+class AffectedComponent(BaseModel):
+    primary: str = "unknown"
+    secondary: List[str] = Field(default_factory=list)
+    is_known_component: bool = False
 
 
-def build_triage_user_prompt(submission: BugSubmission) -> str:
-    parts = [
-        f"Bug ID: {submission.bug_id}",
-        f"Title: {submission.title}",
-        f"Description: {submission.description or '(none provided)'}",
-        f"Environment: {submission.environment or '(not specified)'}",
-        f"Metadata: {submission.metadata}",
-    ]
-    if submission.raw_logs:
-        parts.append(f"Raw Logs:\n{submission.raw_logs}")
-    if submission.stack_trace:
-        parts.append(f"Stack Trace:\n{submission.stack_trace}")
-    return "\n\n".join(parts)
+class TriageOutput(BaseModel):
+    agent: str = "triage_agent"
+    submission_id: str
+    severity: str = "Medium"  # Critical | High | Medium | Low
+    priority: str = "Medium"  # Critical/Urgent | High | Medium | Low
+    impact_level: str = "medium"
+    urgency_level: str = "medium"
+    affected_component: AffectedComponent = Field(default_factory=AffectedComponent)
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    reasoning: str = ""
+    missing_information: List[str] = Field(default_factory=list)
 
 
-def triage_bug(
-    submission: BugSubmission,
-    components: Sequence[str] = DEFAULT_COMPONENTS,
-    model: str = "gemini-2.5-flash",
-) -> TriageOutput:
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY environment variable is not set.")
+COMPONENT_CATALOG = {
+    "auth-service": "Authentication, session refresh, tokens, login/logout",
+    "api-gateway": "Routing, rate limiting, request headers, gateway proxies",
+    "ingestion-pipeline": "Dataset cleaning, chunking, embedding generation, vector indexing",
+    "storage-upload": "File upload validation, log/attachment storage, persistence",
+    "ui-submission": "Frontend submission form, diagnosis display, analytics UI",
+    "core-runtime": "General application runtime, background jobs, configuration",
+}
 
-    client = genai.Client(api_key=api_key)
-    system_prompt = build_triage_system_prompt(components)
-    user_prompt = build_triage_user_prompt(submission)
 
-    response = client.models.generate_content(
-        model=model,
-        contents=user_prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            temperature=0.1,
-            response_mime_type="application/json",
-            response_schema=TriageOutput,
+SYSTEM_PROMPT = """You are the Triage Agent for an Intelligent Bug Diagnosis Platform.
+Classify the submitted bug report into:
+- severity: Critical | High | Medium | Low
+- priority: Critical | High | Medium | Low
+- impact_level and urgency_level: low | medium | high | critical
+- affected_component: map to known components when clear, else "unknown"
+- confidence: float between 0.0 and 1.0 based on evidence clarity
+- reasoning: concise 2-3 sentence explanation grounded in the bug report
+- missing_information: list of helpful details missing from the report
+
+Return ONLY valid JSON matching the requested schema."""
+
+
+def _heuristic_triage(bug_data: Dict[str, Any]) -> Dict[str, Any]:
+    submission_id = str(bug_data.get("submission_id", "sub_unknown"))
+    text = " ".join(
+        [
+            str(bug_data.get("title", "")),
+            str(bug_data.get("description", "")),
+            str(bug_data.get("stack_trace", "")),
+            str(bug_data.get("logs", "")),
+        ]
+    ).lower()
+
+    if any(k in text for k in ["outofmemory", "data loss", "security", "crash", "down", "500", "nullpointerexception"]):
+        severity, priority, conf = "High", "High", 0.72
+    elif any(k in text for k in ["typo", "cosmetic", "alignment", "minor", "label"]):
+        severity, priority, conf = "Low", "Low", 0.75
+    else:
+        severity, priority, conf = "Medium", "Medium", 0.65
+
+    hint = str(bug_data.get("component_hint") or "").strip().lower()
+    matched_comp = "unknown"
+    is_known = False
+    if hint in COMPONENT_CATALOG:
+        matched_comp, is_known = hint, True
+    else:
+        for comp in COMPONENT_CATALOG:
+            token = comp.split("-")[0]
+            if token in text:
+                matched_comp, is_known = comp, True
+                break
+
+    missing = []
+    if not bug_data.get("environment"):
+        missing.append("Environment / runtime version details")
+    if not (bug_data.get("stack_trace") or bug_data.get("logs")):
+        missing.append("Stack trace or application error logs")
+
+    return {
+        "agent": "triage_agent",
+        "submission_id": submission_id,
+        "severity": severity,
+        "priority": priority,
+        "impact_level": severity.lower(),
+        "urgency_level": priority.lower(),
+        "affected_component": {
+            "primary": matched_comp,
+            "secondary": [],
+            "is_known_component": is_known,
+        },
+        "confidence": conf,
+        "reasoning": (
+            f"Classified as {severity} severity and {priority} priority based on reported "
+            f"symptoms and error indicators. Mapped primary component to '{matched_comp}'."
         ),
+        "missing_information": missing,
+    }
+
+
+def run_triage_agent(bug_data: Dict[str, Any]) -> TriageOutput:
+    fallback = _heuristic_triage(bug_data)
+    user_prompt = (
+        f"Known component catalog: {COMPONENT_CATALOG}\n"
+        f"Bug submission:\n{bug_data}"
     )
-
-    if response.parsed is not None:
-        return response.parsed
-
-    return TriageOutput.model_validate_json(response.text)
+    raw = call_llm_json(SYSTEM_PROMPT, user_prompt, fallback_data=fallback)
+    return TriageOutput.model_validate(raw)
