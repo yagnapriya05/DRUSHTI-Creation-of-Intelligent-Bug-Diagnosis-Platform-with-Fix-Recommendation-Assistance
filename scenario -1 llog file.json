@@ -1,0 +1,72 @@
+{
+  "submission_id": "sub_20261218_001",
+  "scenario": "Scenario 1: Full Bug Report (Java / Auth Service — Critical)",
+  "submitted_at": "2026-12-18T07:55:10.119Z",
+  "orchestration_status": "completed",
+  "bug_report": {
+    "title": "NullPointerException during session refresh in auth-service",
+    "hints": {
+      "component": "Auto-detect via Triage Agent",
+      "severity": "Auto-classify via Triage Agent"
+    },
+    "environment": {
+      "os": "Linux x86_64",
+      "runtime_version": "Java 21.0.2"
+    },
+    "steps_to_reproduce": [
+      "Log in with a valid user account and let the access token expire.",
+      "Trigger a background session refresh request to /api/v1/auth/refresh."
+    ],
+    "expected_behavior": "The service should issue a new access token or return a clean 401 Unauthorized response.",
+    "actual_behavior": "The request fails with a 500 error and throws a NullPointerException when reading the refresh token string.",
+    "impact": "Active users are unexpectedly logged out during peak traffic."
+  },
+  "triage": {
+    "agent": "triage_agent",
+    "status": "success",
+    "output": {
+      "submission_id": "sub_20261218_001",
+      "severity": "Critical",
+      "priority": "P0",
+      "impact_level": "critical",
+      "urgency_level": "high",
+      "affected_component": {
+        "primary": "auth-service",
+        "secondary": [],
+        "is_known_component": true
+      },
+      "confidence": 0.94,
+      "reasoning": "Unhandled NullPointerException during /api/v1/auth/refresh returns HTTP 500 and unexpectedly logs out active users during peak traffic. Missing a null/blank guard on refreshToken causes session-renewal failure without a clean 401 fallback.",
+      "missing_information": [
+        "Whether refreshToken is null due to missing cookie/header extraction, Redis/store eviction, or expired session state",
+        "Affected replica count and error rate percentage across availability zones"
+      ]
+    }
+  },
+  "log_analysis": {
+    "agent": "log_analysis_agent",
+    "status": "success",
+    "output": {
+      "submission_id": "sub_20261218_001",
+      "logs_present": true,
+      "log_format_detected": "jvm_stacktrace_with_plain_text_logs",
+      "exception_type": "java.lang.NullPointerException",
+      "error_message": "Cannot invoke \"String.trim()\" because \"refreshToken\" is null",
+      "failure_point": {
+        "file_name": "TokenManager.java",
+        "class_name": "com.platform.auth.TokenManager",
+        "method_name": "refresh",
+        "line_number": 84
+      },
+      "affected_code_path": [
+        "AuthFilter.doFilter(AuthFilter.java:39)",
+        "SessionService.renew(SessionService.java:52)",
+        "TokenManager.refresh(TokenManager.java:84)"
+      ],
+      "cause_chain": [],
+      "confidence": 0.96,
+      "notes": "Malformed closing parenthesis detected on AuthFilter.doFilter frame (AuthFilter.java:39); normalized in affected_code_path."
+    }
+  },
+  "errors": []
+}

@@ -1,0 +1,37 @@
+================================================================================
+BUG REPORT & DIAGNOSTIC LOG EXPORT
+================================================================================
+Submission ID : sub_20261218_001
+Scenario      : Scenario 1: Full Bug Report (Java / Auth Service - Critical)
+Timestamp (UTC): 2026-12-18T07:55:10.119Z
+Title         : NullPointerException during session refresh in auth-service
+Component     : auth-service (auto-detected)
+Severity      : Critical (P0)
+OS / Runtime  : Linux x86_64 | Java 21.0.2
+Endpoint      : /api/v1/auth/refresh
+Status        : 500 Internal Server Error
+
+--- STEPS TO REPRODUCE ---
+1. Log in with a valid user account and let the access token expire.
+2. Trigger a background session refresh request to /api/v1/auth/refresh.
+
+--- EXPECTED BEHAVIOR ---
+Issue a new access token or return a clean 401 Unauthorized response.
+
+--- ACTUAL BEHAVIOR ---
+Request fails with HTTP 500 and throws NullPointerException when reading refreshToken.
+
+--- IMPACT ---
+Active users are unexpectedly logged out during peak traffic.
+
+--- ERROR LOGS ---
+[2026-12-18T07:55:10.104Z] INFO  auth-service - Incoming refresh request for session_id=sess_9921
+[2026-12-18T07:55:10.118Z] ERROR auth-service - Refresh failed: null token encountered during renewal
+[2026-12-18T07:55:10.119Z] ERROR auth-service - Unhandled exception in AuthFilter.doFilter (status=500)
+
+--- STACK TRACE ---
+java.lang.NullPointerException: Cannot invoke "String.trim()" because "refreshToken" is null
+    at com.platform.auth.TokenManager.refresh(TokenManager.java:84)
+    at com.platform.auth.SessionService.renew(SessionService.java:52)
+    at com.platform.auth.AuthFilter.doFilter(AuthFilter.java:39
+================================================================================
